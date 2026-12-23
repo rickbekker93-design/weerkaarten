@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Weerkaarten ICON-D2 en HARMONIE</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.6.0/dist/maplibre-gl.css">
+<style>
+:root{--bg:#f3f5f7;--fg:#14202b;--mut:#596774;--line:#cfd6dd;--acc:#1d5c87;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#121a22;--fg:#e8edf2;--mut:#9aa8b5;--line:#2d3b48;--acc:#3f8fc4;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
+.bar{display:flex;flex-wrap:wrap;gap:6px;padding:8px;align-items:center}
+button,select{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:6px 10px;cursor:pointer}
+button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#fff}
+select{max-width:100%}
+#map{flex:1;min-height:280px}
+#time{flex:1;min-width:140px;accent-color:var(--acc)}
+#when{font-weight:600;min-width:11em}
+#legend{display:flex;overflow-x:auto;padding:0 8px;font-size:11px}
+#legend span{flex:1;min-width:26px;text-align:center;border-top:8px solid}
+#info{padding:4px 8px 8px;color:var(--mut);font-size:12px}
+#info b{color:var(--fg)}
+</style>
+</head>
+<body>
+<div class="bar">
+  <button data-model="dwd_icon_d2" aria-pressed="true">ICON-D2</button>
+  <button data-model="knmi_harmonie_arome_netherlands" aria-pressed="false">HARMONIE 43</button>
+  <select id="layer" aria-label="Kaartlaag"></select>
+</div>
+<div class="bar" id="quick"></div>
+<div id="map"></div>
+<div id="legend"></div>
+<div class="bar">
+  <button id="play">Afspelen</button>
+  <input type="range" id="time" min="0" value="0" aria-label="Verwachtingstijd">
+  <span id="when">Laden…</span>
+</div>
+<div id="info">Klik op de kaart voor de waarden op die plek.</div>
+<div id="info">Data: DWD en KNMI via <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> (CC BY 4.0). <span id="run"></span></div>
+
+<div id="error" role="alert" style="padding:0 8px 8px;color:#e0533d"></div>
+<script>
+function showError(m){ const e = document.getElementById('error'); if(!e.textContent.includes(m)) e.textContent += 'Fout: ' + m + '. '; }
+addEventListener('error', e => showError(e.message || 'een onderdeel kon niet laden'));
+addEventListener('unhandledrejection', e => showError(String(e.reason?.message || e.reason)));
+</script>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@5.6.0/dist/maplibre-gl.js"></script>
+<script type="module">
+const maplibregl = window.maplibregl;
+import * as OM from 'https://cdn.jsdelivr.net/npm/@openmeteo/weather-map-layer@0.3.3/dist/index.mjs';
+
+const $ = s => document.querySelector(s);
+const BASE = 'https://openmeteo.s3.amazonaws.com/data_spatial/';
+const NAMES = {
+  precipitation:'Neerslagsom 1 uur', visibility:'Zicht', cloud_cover:'Bewolking totaal',
+  cloud_cover_low:'Lage bewolking', cloud_cover_mid:'Middelbare bewolking', cloud_cover_high:'Hoge bewolking',
+  temperature_2m:'Temperatuur', relative_humidity_2m:'Luchtvochtigheid', dew_point_2m:'Dauwpunt',
+  wind_speed_10m:'Wind 10 m', wind_gusts_10m:'Windstoten', pressure_msl:'Luchtdruk', cape:'Onweersenergie (CAPE)',
+  snowfall:'Sneeuwval', snow_depth:'Sneeuwdek', rain:'Regen', showers:'Buien', weather_code:'Weertype',
+  shortwave_radiation:'Zonnestraling', lightning_potential:'Bliksemkans', updraft:'Opwaartse stroming'
+};
+const QUICK = ['radar','cape','uh','lpi','precipitation','cloud_cover','cloud_cover_low','visibility','temperature_2m','wind_speed_10m','wind_gusts_10m'];
+let model = 'dwd_icon_d2', variable = 'radar', times = [], timer = null, point = null, marker, ready = false, dwd = null, omTimes = [];
+const isDwd = () => model === 'dwd_icon_d2' && !!dwd?.layers[variable];
+
+maplibregl.addProtocol('om', OM.omProtocol);
+const map = new maplibregl.Map({container:'map', style:'https://tiles.openfreemap.org/styles/positron', center:[5.3,52.1], zoom:6.3});
+map.addControl(new maplibregl.NavigationControl());
+map.addControl(new maplibregl.FullscreenControl());
+
+const label = v => (model === 'dwd_icon_d2' && dwd?.layers[v]?.label) || NAMES[v] || v.replace(/_/g,' ');
+const fmt = d => !d || isNaN(d) ? '–' : d.toLocaleString('nl-NL',{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit',timeZone:'Europe/Amsterdam'});
+
+function draw(){
+  if(!ready) return;
+  setTimes();
+  if(!times.length) return;
+  const i = +$('#time').value;
+  const url = `om://${BASE}${model}/latest.json?time_step=valid_times_${i}&variable=${variable}`;
+  if(isDwd()) return drawDwd(i);
+  for(const id of ['arrows','dwd','weather']){
+    if(map.getLayer(id)) map.removeLayer(id);
+    if(map.getSource(id)) map.removeSource(id);
+  }
+  const first = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
+  map.addSource('weather',{type:'raster', url, tileSize:512});
+  map.addLayer({id:'weather', type:'raster', source:'weather', paint:{'raster-opacity':0.75}}, first);
+  if(variable.startsWith('wind_speed')){
+    map.addSource('arrows',{type:'vector', url:url+'&arrows=true'});
+    map.addLayer({id:'arrows', type:'line', source:'arrows', 'source-layer':'wind-arrows', paint:{'line-color':'#111','line-width':1.5}}, first);
+  }
+  if(map.getLayer('coast')) map.moveLayer('coast', first);
+  $('#when').textContent = fmt(times[i]);
+  legend();
+  showPoint();
+}
+
+function setTimes(){
+  const next = isDwd() ? dwd.layers[variable].frames.map(f => new Date(f.time)) : omTimes;
+  if(next === times || (times.length === next.length && +times[0] === +next[0] && +times.at(-1) === +next.at(-1))) return;
+  const t = times[+$('#time').value] ?? Date.now();
+  times = next;
+  const min = !isDwd() && times.length > 1 ? 1 : 0;
+  const found = times.findIndex(x => x >= t - 6e4);
+  $('#time').min = min;
+  $('#time').max = times.length - 1;
+  $('#time').value = Math.max(found, min);
+}
+
+// Eigen DWD-plaatjes: alleen de afbeelding wisselen, dat speelt vloeiend af
+function drawDwd(i){
+  const [w,s,e,n] = dwd.bounds, url = 'radar/' + dwd.layers[variable].frames[i].file + '?' + encodeURIComponent(dwd.run);
+  for(const id of ['arrows','weather']){
+    if(map.getLayer(id)) map.removeLayer(id);
+    if(map.getSource(id)) map.removeSource(id);
+  }
+  if(map.getSource('dwd')) map.getSource('dwd').updateImage({url});
+  else {
+    const first = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
+    map.addSource('dwd',{type:'image', url, coordinates:[[w,n],[e,n],[e,s],[w,s]]});
+    map.addLayer({id:'dwd', type:'raster', source:'dwd', paint:{'raster-opacity':0.85, 'raster-fade-duration':0, 'raster-resampling':'nearest'}}, first);
+    if(map.getLayer('coast')) map.moveLayer('coast', first);
+  }
+  $('#when').textContent = fmt(times[i]);
+  $('#run').textContent = 'Modelrun: ' + fmt(new Date(dwd.run));
+  legend(); showPoint();
+}
+
+function legend(){
+  const el = $('#legend'); el.innerHTML = '';
+  try{
+    const d = isDwd() && dwd.layers[variable];
+    const s = d ? {breakpoints:d.levels, colors:d.colors, unit:d.unit} : OM.getColorScale?.(variable, false);
+    if(!s?.breakpoints) return;
+    const step = Math.ceil(s.breakpoints.length / 14);
+    s.breakpoints.forEach((b,i) => {
+      if(i % step) return;
+      const c = s.colors[i], x = document.createElement('span');
+      x.style.borderColor = Array.isArray(c) ? `rgb(${c[0]},${c[1]},${c[2]})` : c;
+      x.textContent = b;
+      el.append(x);
+    });
+    el.append(' ' + (s.unit || ''));
+  }catch(e){}
+}
+
+async function load(){
+  $('#error').textContent = '';
+  stop(); times = []; omTimes = [];
+  $('#when').textContent = 'Laden…';
+  const wanted = model;
+  try{
+    dwd = await fetch('radar/index.json', {cache:'no-store'}).then(r => r.ok ? r.json() : null).catch(() => null);
+    let meta;
+    try{
+      const r = await fetch(`${BASE}${wanted}/latest.json`, {cache:'no-store'});
+      if(!r.ok) throw new Error('Open-Meteo gaf code ' + r.status);
+      meta = await r.json();
+    }catch(e){
+      // Zonder Open-Meteo blijven de eigen DWD-lagen van ICON-D2 werken
+      if(wanted !== 'dwd_icon_d2' || !dwd) throw e;
+      showError('overige ICON-D2 lagen niet geladen: ' + e.message);
+      meta = {variables:[], valid_times:[], reference_time:dwd.run};
+    }
+    if(wanted !== model) return;
+    if(wanted === 'dwd_icon_d2' && !dwd) showError('radarbestanden ontbreken, controleer Actions op GitHub');
+    // Windcomponenten samenvoegen tot windsnelheid
+    const vars = [...new Set(meta.variables
+      .filter(v => !/(_v_component|wind_direction)/.test(v))
+      .map(v => v.replace(/^wind_u_component/,'wind_speed')))];
+    if(model === 'dwd_icon_d2' && dwd){
+      // precipitation ontbreekt in de Open-Meteo bestanden van ICON-D2
+      for(const k of ['precipitation', ...Object.keys(dwd.layers)]) if(vars.includes(k)) vars.splice(vars.indexOf(k), 1);
+      vars.unshift(...Object.keys(dwd.layers));
+    }
+    if(!vars.includes(variable)) variable = vars[0];
+    $('#layer').replaceChildren(...vars.map(v => new Option(label(v), v, false, v === variable)));
+    $('#quick').replaceChildren(...QUICK.filter(v => vars.includes(v)).map(v => {
+      const b = document.createElement('button');
+      b.textContent = label(v);
+      b.dataset.v = v;
+      b.onclick = () => pick(v);
+      return b;
+    }));
+    omTimes = meta.valid_times.map(t => new Date(t));
+    $('#run').textContent = 'Modelrun: ' + fmt(new Date(meta.reference_time));
+    mark(); draw();
+  }catch(e){
+    $('#when').textContent = 'Data niet geladen. Kies het model opnieuw.';
+    showError(wanted + ': ' + e.message);
+    for(const id of ['arrows','weather','dwd']){
+      if(map.getLayer(id)) map.removeLayer(id);
+      if(map.getSource(id)) map.removeSource(id);
+    }
+    $('#layer').replaceChildren(); $('#quick').replaceChildren(); $('#legend').replaceChildren(); $('#run').textContent = '';
+  }
+}
+
+function mark(){
+  document.querySelectorAll('[data-v]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === variable));
+  document.querySelectorAll('[data-model]').forEach(b => b.setAttribute('aria-pressed', b.dataset.model === model));
+}
+function pick(v){ variable = v; $('#layer').value = v; mark(); draw(); }
+
+// Puntwaarden van beide modellen via de forecast-API
+async function showPoint(){
+  if(!point || !times[+$('#time').value] || timer) return;
+  const t = times[+$('#time').value];
+  const hour = new Date(Math.floor(t/36e5)*36e5).toISOString().slice(0,13) + ':00';
+  const out = $('#info');
+  const rows = [['visibility','zicht',v => (v/1000).toFixed(1)+' km'],['cloud_cover','bewolking',v => v+'%'],
+    ['precipitation','neerslag',v => v+' mm/u'],['temperature_2m','temp.',v => v+' °C'],['wind_speed_10m','wind',v => v+' km/u']];
+  try{
+    const res = await Promise.all([['ICON-D2','icon_d2'],['HARMONIE','knmi_harmonie_arome_netherlands']].map(async ([name,id]) => {
+      const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${point.lat}&longitude=${point.lng}&models=${id}&hourly=${rows.map(x=>x[0])}&start_hour=${hour}&end_hour=${hour}&timezone=GMT`);
+      const h = (await r.json()).hourly;
+      return `<b>${name}</b>: ` + (h ? rows.map(([k,n,f]) => `${n} ${h[k][0] == null ? '–' : f(h[k][0])}`).join(', ') : 'geen data');
+    }));
+    out.innerHTML = res.join('<br>');
+  }catch(e){ out.textContent = 'Puntwaarden niet geladen. Klik nog eens op de kaart.'; }
+}
+
+function stop(){ clearInterval(timer); timer = null; $('#play').textContent = 'Afspelen'; }
+$('#play').onclick = () => {
+  if(timer){ stop(); showPoint(); return; }
+  $('#play').textContent = 'Pauze';
+  timer = setInterval(() => {
+    if(!map.areTilesLoaded()) return;
+    $('#time').value = +$('#time').value + 1 < times.length ? +$('#time').value + 1 : +$('#time').min; draw();
+  }, 600);
+};
+$('#time').oninput = () => { stop(); $('#when').textContent = fmt(times[+$('#time').value]); };
+$('#time').onchange = draw;
+$('#layer').onchange = e => pick(e.target.value);
+document.querySelectorAll('[data-model]').forEach(b => b.onclick = () => { model = b.dataset.model; mark(); load(); });
+map.on('click', e => {
+  point = e.lngLat;
+  marker ??= new maplibregl.Marker();
+  marker.setLngLat(point).addTo(map);
+  stop(); showPoint();
+});
+map.on('error', e => showError(e.error?.message || 'kaart kon niet laden'));
+map.on('load', () => {
+  map.addLayer({id:'coast', type:'line', source:'openmaptiles', 'source-layer':'water', paint:{'line-color':'#333','line-width':0.8}});
+  ready = true; load();
+});
+setInterval(() => { if(!timer) load(); }, 18e5);
+</script>
+</body>
+</html>

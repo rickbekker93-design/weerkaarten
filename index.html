@@ -79,7 +79,6 @@ function draw(){
   setTimes();
   if(!times.length) return;
   const i = +$('#time').value;
-  $('#error').textContent = '';
   const url = `om://${BASE}${model}/latest.json?time_step=valid_times_${i}&variable=${variable}`;
   if(isDwd()) return drawDwd(i);
   for(const id of ['arrows','dwd','weather']){
@@ -149,15 +148,25 @@ function legend(){
 }
 
 async function load(){
+  $('#error').textContent = '';
   stop(); times = []; omTimes = [];
   $('#when').textContent = 'Laden…';
   const wanted = model;
   try{
-    const r = await fetch(`${BASE}${wanted}/latest.json`, {cache:'no-store'});
-    if(!r.ok) throw new Error(r.status);
-    const meta = await r.json();
     dwd = await fetch('radar/index.json', {cache:'no-store'}).then(r => r.ok ? r.json() : null).catch(() => null);
+    let meta;
+    try{
+      const r = await fetch(`${BASE}${wanted}/latest.json`, {cache:'no-store'});
+      if(!r.ok) throw new Error('Open-Meteo gaf code ' + r.status);
+      meta = await r.json();
+    }catch(e){
+      // Zonder Open-Meteo blijven de eigen DWD-lagen van ICON-D2 werken
+      if(wanted !== 'dwd_icon_d2' || !dwd) throw e;
+      showError('overige ICON-D2 lagen niet geladen: ' + e.message);
+      meta = {variables:[], valid_times:[], reference_time:dwd.run};
+    }
     if(wanted !== model) return;
+    if(wanted === 'dwd_icon_d2' && !dwd) showError('radarbestanden ontbreken, controleer Actions op GitHub');
     // Windcomponenten samenvoegen tot windsnelheid
     const vars = [...new Set(meta.variables
       .filter(v => !/(_v_component|wind_direction)/.test(v))
@@ -181,6 +190,12 @@ async function load(){
     mark(); draw();
   }catch(e){
     $('#when').textContent = 'Data niet geladen. Kies het model opnieuw.';
+    showError(wanted + ': ' + e.message);
+    for(const id of ['arrows','weather','dwd']){
+      if(map.getLayer(id)) map.removeLayer(id);
+      if(map.getSource(id)) map.removeSource(id);
+    }
+    $('#layer').replaceChildren(); $('#quick').replaceChildren(); $('#legend').replaceChildren(); $('#run').textContent = '';
   }
 }
 

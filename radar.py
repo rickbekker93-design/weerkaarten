@@ -27,9 +27,12 @@ def listing(url):
 def path(param, run, step=""):
     return f"{BASE}{param}/r/{urllib.parse.quote(run)}/s/{step}"
 
-def read(url):
-    r = http.get(url, timeout=120); r.raise_for_status()
-    g = ec.codes_new_from_message(r.content)
+def fetch(url):
+    r = http.get(url, timeout=(10, 60)); r.raise_for_status()
+    return r.content
+
+def read(data):
+    g = ec.codes_new_from_message(data)
     ec.codes_set(g, "missingValue", -999)
     v = ec.codes_get_values(g); ec.codes_release(g)
     return v
@@ -53,17 +56,16 @@ lons = W + (np.arange(width) + .5) * (E_ - W) / width
 ys = merc(N) - (np.arange(height) + .5) * (merc(N) - merc(S)) / height
 lats = np.degrees(2*np.arctan(np.exp(ys)) - np.pi/2)
 glon, glat = np.meshgrid(lons, lats)
-tree = cKDTree(xyz(read(path("CLAT", run, "PT000H00M.grib2")), read(path("CLON", run, "PT000H00M.grib2"))))
+tree = cKDTree(xyz(read(fetch(path("CLAT", run, "PT000H00M.grib2"))), read(fetch(path("CLON", run, "PT000H00M.grib2")))))
 dist, idx = tree.query(xyz(glat.ravel(), glon.ravel()))
 outside = dist > 0.0008  # ongeveer 5 km
 
 start = dt.datetime.fromisoformat(run).replace(tzinfo=dt.timezone.utc)
 index = {"run": start.isoformat(), "bounds": [W, S, E_, N], "layers": {}}
 
-def frame(job):
-    key, step = job
-    param, _, _, levels, colors = FIELDS[key]
-    v = read(path(param, run, step))[idx]
+def frame(key, step, data):
+    _, _, _, levels, colors = FIELDS[key]
+    v = read(data)[idx]
     v[outside] = -999
     lut = np.array([(0,0,0,0)] + [tuple(bytes.fromhex(c[1:])) + (220,) for c in colors], np.uint8)
     img = lut[np.searchsorted(levels, v, side="right")].reshape(height, width, 4)
@@ -75,10 +77,17 @@ def frame(job):
 with ThreadPoolExecutor(6) as pool:
     for key, (param, label, unit, levels, colors) in FIELDS.items():
         try:
-            steps = [s for s in listing(path(param, run)) if s.endswith(".grib2")]
-            frames = sorted(pool.map(frame, [(key, s) for s in steps]), key=lambda f: f["time"])
+            # radar per kwartier, de rest per uur
+            steps = [s for s in listing(path(param, run)) if s.endswith("M.grib2" if key == "radar" else "H00M.grib2")]
+            print(key, "start:", len(steps), "bestanden", flush=True)
+            frames = []
+            for i in range(0, len(steps), 12):
+                part = steps[i:i+12]
+                for step, data in zip(part, pool.map(fetch, [path(param, run, s) for s in part])):
+                    frames.append(frame(key, step, data))
+                print(key, len(frames), "/", len(steps), flush=True)
+            frames.sort(key=lambda f: f["time"])
             index["layers"][key] = {"label": label, "unit": unit, "levels": levels, "colors": colors, "frames": frames}
-            print(key, len(frames))
         except Exception as err:  # één ontbrekend veld mag de rest niet tegenhouden
             print(key, "mislukt:", err)
 if "radar" not in index["layers"]:

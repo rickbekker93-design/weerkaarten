@@ -39,7 +39,7 @@ select{max-width:100%}
   <span id="when">Laden…</span>
 </div>
 <div id="info">Klik op de kaart voor de waarden op die plek.</div>
-<div id="info">Data: DWD en KNMI via <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> (CC BY 4.0). <span id="run"></span></div>
+<div id="info">Data: DWD en KNMI via <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> (CC BY 4.0). <span id="run"></span> <span id="pre"></span></div>
 
 <div id="error" role="alert" style="padding:0 8px 8px;color:#e0533d"></div>
 <script>
@@ -79,15 +79,24 @@ function draw(){
   setTimes();
   if(!times.length) return;
   const i = +$('#time').value;
-  const url = `om://${BASE}${model}/latest.json?time_step=valid_times_${i}&variable=${variable}`;
+  const omUrl = k => `om://${BASE}${model}/latest.json?time_step=valid_times_${k}&variable=${variable}`;
+  const url = omUrl(i);
   if(isDwd()) return drawDwd(i);
-  for(const id of ['arrows','dwd','weather']){
+  frameRequest++; $('#pre').textContent = ''; preloading = '';
+  for(const id of ['arrows','dwd']){
     if(map.getLayer(id)) map.removeLayer(id);
     if(map.getSource(id)) map.removeSource(id);
   }
   const first = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
-  map.addSource('weather',{type:'raster', url, tileSize:512});
-  map.addLayer({id:'weather', type:'raster', source:'weather', paint:{'raster-opacity':0.75}}, first);
+  const want = new Map([i, i+1, i+2].filter(k => k < times.length).map(k => [`om-${model}-${variable}-${k}`, k]));
+  clearOm(want);
+  for(const [id,k] of want){
+    if(!map.getSource(id)){
+      map.addSource(id,{type:'raster', url:omUrl(k), tileSize:512});
+      map.addLayer({id, type:'raster', source:id, paint:{'raster-opacity':0, 'raster-opacity-transition':{duration:0}, 'raster-fade-duration':0}}, first);
+    }
+    map.setPaintProperty(id, 'raster-opacity', k === i ? 0.75 : 0);
+  }
   if(variable.startsWith('wind_speed')){
     map.addSource('arrows',{type:'vector', url:url+'&arrows=true'});
     map.addLayer({id:'arrows', type:'line', source:'arrows', 'source-layer':'wind-arrows', paint:{'line-color':'#111','line-width':1.5}}, first);
@@ -110,13 +119,45 @@ function setTimes(){
   $('#time').value = Math.max(found, min);
 }
 
-// Eigen DWD-plaatjes: alleen de afbeelding wisselen, dat speelt vloeiend af
-function drawDwd(i){
-  const [w,s,e,n] = dwd.bounds, url = 'radar/' + dwd.layers[variable].frames[i].file + '?' + encodeURIComponent(dwd.run);
-  for(const id of ['arrows','weather']){
-    if(map.getLayer(id)) map.removeLayer(id);
-    if(map.getSource(id)) map.removeSource(id);
+function clearOm(keep = new Map()){
+  for(const {id} of map.getStyle().layers.filter(l => l.id.startsWith('om-') && !keep.has(l.id))){
+    map.removeLayer(id); map.removeSource(id);
   }
+}
+
+const blobs = new Map();
+let frameRequest = 0, preloading = '';
+const frameUrl = f => 'radar/' + f.file + '?' + encodeURIComponent(dwd.run);
+function getFrame(url){
+  if(!blobs.has(url)) blobs.set(url, fetch(url)
+    .then(r => { if(!r.ok) throw new Error(r.status); return r.blob(); })
+    .then(b => URL.createObjectURL(b))
+    .catch(() => { blobs.delete(url); return url; }));
+  return blobs.get(url);
+}
+async function preload(key, start){
+  const id = key + dwd.run;
+  if(preloading === id) return;
+  preloading = id;
+  const frames = dwd.layers[key].frames;
+  const queue = [...frames.slice(start), ...frames.slice(0, start)].map(frameUrl);
+  let done = 0;
+  await Promise.all(Array.from({length:6}, async () => {
+    while(queue.length && preloading === id){
+      await getFrame(queue.shift());
+      if(preloading === id) $('#pre').textContent = ++done < frames.length ? `Vooraf laden ${done}/${frames.length}` : 'Alle tijdstappen geladen.';
+    }
+  }));
+}
+
+// Eigen DWD-plaatjes: alleen de afbeelding wisselen, dat speelt vloeiend af
+async function drawDwd(i){
+  const request = ++frameRequest;
+  clearOm();
+  preload(variable, i);
+  const [w,s,e,n] = dwd.bounds, url = await getFrame(frameUrl(dwd.layers[variable].frames[i]));
+  if(request !== frameRequest || !isDwd()) return;
+  if(map.getLayer('arrows')){ map.removeLayer('arrows'); map.removeSource('arrows'); }
   if(map.getSource('dwd')) map.getSource('dwd').updateImage({url});
   else {
     const first = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
@@ -150,10 +191,14 @@ function legend(){
 async function load(){
   $('#error').textContent = '';
   stop(); times = []; omTimes = [];
+  frameRequest++; preloading = ''; $('#pre').textContent = ''; clearOm();
   $('#when').textContent = 'Laden…';
   const wanted = model;
   try{
     dwd = await fetch('radar/index.json', {cache:'no-store'}).then(r => r.ok ? r.json() : null).catch(() => null);
+    for(const [url, blob] of blobs){
+      if(dwd && !url.endsWith(encodeURIComponent(dwd.run))){ blob.then(u => URL.revokeObjectURL(u)); blobs.delete(url); }
+    }
     let meta;
     try{
       const r = await fetch(`${BASE}${wanted}/latest.json`, {cache:'no-store'});
@@ -191,7 +236,8 @@ async function load(){
   }catch(e){
     $('#when').textContent = 'Data niet geladen. Kies het model opnieuw.';
     showError(wanted + ': ' + e.message);
-    for(const id of ['arrows','weather','dwd']){
+    clearOm();
+    for(const id of ['arrows','dwd']){
       if(map.getLayer(id)) map.removeLayer(id);
       if(map.getSource(id)) map.removeSource(id);
     }

@@ -6,8 +6,8 @@
 <title>Weerkaarten ICON-D2 en HARMONIE</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@5.6.0/dist/maplibre-gl.css">
 <style>
-:root{--bg:#f3f5f7;--fg:#14202b;--mut:#596774;--line:#cfd6dd;--acc:#1d5c87;color-scheme:light}
-@media(prefers-color-scheme:dark){:root{--bg:#121a22;--fg:#e8edf2;--mut:#9aa8b5;--line:#2d3b48;--acc:#3f8fc4;color-scheme:dark}}
+:root{--bg:#23272b;--fg:#e8eaed;--mut:#a3abb3;--line:#40464d;--acc:#3f8fc4;color-scheme:dark}
+a{color:#7fbfe8}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%}
 body{display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif}
@@ -99,7 +99,7 @@ function draw(){
   }
   if(variable.startsWith('wind_speed')){
     map.addSource('arrows',{type:'vector', url:url+'&arrows=true'});
-    map.addLayer({id:'arrows', type:'line', source:'arrows', 'source-layer':'wind-arrows', paint:{'line-color':'#111','line-width':1.5}}, first);
+    map.addLayer({id:'arrows', type:'line', source:'arrows', 'source-layer':'wind-arrows', paint:{'line-color':'#fff','line-width':1.5}}, first);
   }
   if(map.getLayer('coast')) map.moveLayer('coast', first);
   $('#when').textContent = fmt(times[i]);
@@ -289,8 +289,26 @@ map.on('click', e => {
   stop(); showPoint();
 });
 map.on('error', e => showError(e.error?.message || 'kaart kon niet laden'));
+// Ondergrondkaart in antraciet kleuren
+function darkMap(){
+  for(const l of map.getStyle().layers){
+    const set = (k,v) => map.setPaintProperty(l.id, k, v);
+    const water = l['source-layer'] === 'water' || l['source-layer'] === 'waterway';
+    if(l.type === 'background') set('background-color', '#2e3338');
+    else if(l.type === 'fill'){
+      set('fill-color', water ? '#1b1f23' : '#2e3338');
+      set('fill-outline-color', water ? '#1b1f23' : '#2e3338');
+      if(l.paint?.['fill-pattern']) set('fill-opacity', 0);
+    }
+    else if(l.type === 'line') set('line-color', water ? '#1b1f23' : '#565d65');
+    else if(l.type === 'symbol'){
+      set('text-color', '#e8eaed'); set('text-halo-color', '#1b1f23'); set('icon-opacity', 0.4);
+    }
+  }
+}
 map.on('load', () => {
-  map.addLayer({id:'coast', type:'line', source:'openmaptiles', 'source-layer':'water', paint:{'line-color':'#333','line-width':0.8}});
+  darkMap();
+  map.addLayer({id:'coast', type:'line', source:'openmaptiles', 'source-layer':'water', paint:{'line-color':'#aeb6be','line-width':0.8}});
   ready = true; load();
 });
 setInterval(() => { if(!timer) load(); }, 18e5);
